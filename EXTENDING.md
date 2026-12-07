@@ -148,8 +148,11 @@ python3 scripts/check.py
 
 The privacy check is the one to care about. If you are adapting a tool from
 your own setup, it will catch league ids, team names and home paths before they
-reach a public repo. Add your own identifiers to `PRIVATE` in
-`scripts/check.py` so it guards your leagues too.
+reach a public repo. Put your own identifiers in
+`~/.config/sleeper-mcp/private-patterns.txt`, one regex per line, so it guards
+your leagues too (`SLEEPER_MCP_PRIVATE_PATTERNS` names another path). Do not
+put them in `scripts/check.py`: that file is public, and a list of what to hide
+publishes what it hides.
 
 ## What the core will not absorb
 

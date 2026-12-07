@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import pathlib
 import re
 import subprocess
@@ -39,7 +40,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PKG = ROOT / "sleeper_mcp"
 
-GREEN, RED, DIM, OFF = "\033[32m", "\033[31m", "\033[2m", "\033[0m"
+GREEN, RED, YELLOW, DIM, OFF = ("\033[32m", "\033[31m", "\033[33m", "\033[2m",
+                                "\033[0m")
 
 
 def ok(msg: str) -> bool:
@@ -69,55 +71,120 @@ def check_syntax() -> bool:
     return fail("syntax", bad) if bad else ok(f"syntax ({len(py_files())} files)")
 
 
-# Identifiers from the private server this was extracted from. Anything here
-# appearing in a committed file means someone's league leaked into a public
-# repo. Numeric ids are matched exactly; names case-insensitively.
-PRIVATE = [
-    r"\b1389357403081801728\b", r"\b1367220194950270976\b",
-    r"\b1128178810970558464\b", r"\b1257085181978755072\b",
-    r"\b24749\b",
-    r"scatbacks", r"cave dwellers", r"king of iron fist",
-    r"supacreamy", r"androux", r"aegis", r"privateer",
-    r"myfantasyleague", r"joshhayden",
-    r"/home/[a-z]+/", r"~/Projects/sleeper\b",
-]
-# Files allowed to contain these strings.
+# Patterns that are true of ANY checkout, so they can live in a public file:
+# a home-directory path means a local file was committed by accident.
+GENERIC_PATTERNS = [r"/home/[a-z]+/"]
+
+# One person's identifiers (league ids, team names, usernames) must NOT be in
+# this file. The repo is public, and a list of what to hide publishes what it
+# hides: the private server's ids sat here in plain text, exempted from the
+# very check they fed. They live in a local file outside the repo, one regex
+# per line, matched case-insensitively; a line starting with # is a comment.
+# SLEEPER_MCP_PRIVATE_PATTERNS names another path.
+PRIVATE_FILE = pathlib.Path(
+    os.environ.get("SLEEPER_MCP_PRIVATE_PATTERNS")
+    or pathlib.Path.home() / ".config" / "sleeper-mcp" / "private-patterns.txt")
+
+# Files allowed to contain these strings, by path from the repo root.
 #
 #   API-NOTES.md   documents the extraction's history in prose
-#   check.py       IS the pattern list, so it always matches itself. This is
-#                  the classic self-match: a scanner containing the strings it
-#                  scans for finds itself every time, exactly like `pgrep -f`
-#                  matching its own command line. Exempting the checker is the
-#                  honest fix; obfuscating the patterns to dodge it would make
-#                  the list unreadable for no gain.
-PRIVACY_EXEMPT = {"API-NOTES.md", "check.py"}
+#
+# check.py is NOT exempt any more. It held the list, so it always matched
+# itself; now that the list is outside the repo, the checker is checked too.
+PRIVACY_EXEMPT = {"API-NOTES.md"}
 # Directories that are never ours: a virtualenv inside the checkout is full of
 # other people's paths (pytest and pydantic ship files mentioning /home/...).
 SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules", "dist",
              "build", ".tox", ".mypy_cache", ".pytest_cache"}
 
 
-def check_privacy() -> bool:
-    hits = []
-    for f in sorted(ROOT.rglob("*")):
-        if (not f.is_file() or set(f.parts) & SKIP_DIRS
-                or f.name in PRIVACY_EXEMPT):
-            continue
-        if f.suffix not in (".py", ".md", ".toml", ".json", ".txt", ".sh", ""):
+def _private_patterns() -> tuple[list[str], list[str]]:
+    """The local file's patterns, and a problem for each line that is not a regex."""
+    if not PRIVATE_FILE.is_file():
+        return [], []
+    pats, bad = [], []
+    lines = PRIVATE_FILE.read_text(encoding="utf-8").splitlines()
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
             continue
         try:
-            text = f.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+            re.compile(line)
+        except re.error as e:
+            bad.append(f"{PRIVATE_FILE}:{n}  {line!r}: {e}")
+        pats.append(line)
+    return pats, bad
+
+
+def _pushable_files() -> list[str] | None:
+    """Every file a push could carry: tracked, or untracked and not ignored.
+
+    Ignored files never leave this machine, so they are not searched. The
+    local .coverage database is ignored and full of home paths; searching it
+    would fail every run. None when git cannot list the files.
+    """
+    r = subprocess.run(["git", "ls-files", "-z", "--cached", "--others",
+                        "--exclude-standard"], capture_output=True, cwd=ROOT)
+    if r.returncode:
+        return None
+    return sorted({p for p in r.stdout.decode("utf-8", "replace").split("\0")
+                   if p})
+
+
+def _searchable_text(f: pathlib.Path) -> tuple[str, bool]:
+    """The text to search, and whether the file is binary.
+
+    A BINARY FILE IS NOT SKIPPED. Its printable runs are searched, like
+    strings(1). This check used to skip any file that did not decode as
+    UTF-8, and a committed .coverage database full of home paths passed it.
+    A symlink is searched by its target, which is what git stores.
+    """
+    if f.is_symlink():
+        return os.readlink(f), False
+    data = f.read_bytes()
+    if b"\0" not in data[:8000]:
+        return data.decode("utf-8", "replace"), False
+    runs = re.findall(rb"[\x20-\x7e]{4,}", data)
+    return "\n".join(r.decode("ascii") for r in runs), True
+
+
+def check_privacy() -> bool:
+    private, bad = _private_patterns()
+    if bad:
+        return fail("privacy — the private pattern file has lines that are "
+                    "not regexes", bad)
+    files = _pushable_files()
+    if files is None:
+        return fail("privacy — `git ls-files` failed, so nothing was searched")
+    patterns = GENERIC_PATTERNS + private
+    hits = []
+    for rel in files:
+        f = ROOT / rel
+        if (rel in PRIVACY_EXEMPT or set(pathlib.PurePath(rel).parts) & SKIP_DIRS
+                or not (f.is_symlink() or f.is_file())):
+            continue        # exempt, vendored, or deleted from the work tree
+        try:
+            text, binary = _searchable_text(f)
+        except OSError as e:
+            hits.append(f"{rel}  cannot be read ({e.__class__.__name__}), "
+                        f"so it was not searched")
             continue
-        for pat in PRIVATE:
+        for pat in patterns:
             for m in re.finditer(pat, text, re.IGNORECASE):
-                line = text[:m.start()].count("\n") + 1
-                hits.append(f"{f.relative_to(ROOT)}:{line}  {m.group(0)!r}")
+                where = ("(binary)" if binary
+                         else text[:m.start()].count("\n") + 1)
+                hits.append(f"{rel}:{where}  {m.group(0)!r}")
     if hits:
         return fail("privacy — private identifiers found in committed files",
                     hits + ["", "This repo was extracted from a private server.",
                             "Strip league ids, team names and personal paths."])
-    return ok("privacy (no private identifiers)")
+    if not private:
+        # Pass, but SAY what was not searched. A contributor has no private
+        # file, and that is fine; the owner losing theirs must not look green.
+        print(f"  {YELLOW}warn{OFF}  privacy — no private patterns at "
+              f"{PRIVATE_FILE}; only the generic ones were searched")
+    return ok(f"privacy ({len(files)} files, {len(private)} private and "
+              f"{len(GENERIC_PATTERNS)} generic patterns)")
 
 
 SECRETS = [
