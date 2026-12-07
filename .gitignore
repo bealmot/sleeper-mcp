@@ -6,3 +6,7 @@ dist/
 build/
 *.egg-info/
 .env
+
+# coverage.py data file. scripts/check.py writes it on every run (the
+# pre-push hook runs it), so a tracked copy only shows as changed.
+.coverage
